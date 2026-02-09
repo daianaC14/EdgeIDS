@@ -10,20 +10,17 @@ namespace EdgeIdsDotNet
     {
         private const int Seed = 42;
 
-        // Use the noisy signals (more realistic). Set false to use clean columns.
         private const bool UseNoisySignals = true;
 
-        // Normal label mapping: if your dataset uses something else for normal, add it here.
         private static readonly HashSet<string> NormalAliases = new(StringComparer.OrdinalIgnoreCase)
         {
             "normal", "benign", "none", "no_attack", "0"
         };
 
-        // Simple plausibility thresholds (tune after inspecting distributions)
-        private const float MaxSpeed = 120f;       // dataset units; set generous initially
+        private const float MaxSpeed = 120f;      
         private const float MaxAccel = 40f;
         private const float MaxPosJump = 500f;
-        private const float MinInterval = 1e-6f;   // detect near-zero dt
+        private const float MinInterval = 1e-6f; 
 
         public static void Main()
         {
@@ -41,6 +38,36 @@ namespace EdgeIdsDotNet
 
             Console.WriteLine("\nLoading + feature engineering (this may take a bit)...");
             var rows = LoadVeremiKaggleOnly(path, UseNoisySignals);
+            //downsampling
+            Console.WriteLine("\nApplying Normal-class downsampling...");
+
+            var all = rows.ToList();
+            var normal = all.Where(r =>
+                string.Equals(r.Label, "Normal", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            var attacks = all.Where(r =>
+                !string.Equals(r.Label, "Normal", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            Console.WriteLine($"Before downsampling:");
+            Console.WriteLine($"  Normal rows:  {normal.Count:n0}");
+            Console.WriteLine($"  Attack rows:  {attacks.Count:n0}");
+
+            int targetNormalCount = attacks.Count;
+            var rng = new Random(Seed);
+            var sampledNormal = normal
+                .OrderBy(_ => rng.Next())
+                .Take(targetNormalCount)
+                .ToList();
+
+            rows = attacks.Concat(sampledNormal).ToList();
+
+            Console.WriteLine($"After downsampling:");
+            Console.WriteLine($"  Normal kept:  {sampledNormal.Count:n0}");
+            Console.WriteLine($"  Attack kept:  {attacks.Count:n0}");
+            Console.WriteLine($"  Total rows:   {rows.Count:n0}\n");
+            //end downsampling
 
             Console.WriteLine($"Loaded rows: {rows.Count:n0}");
             if (rows.Count == 0)
@@ -51,7 +78,6 @@ namespace EdgeIdsDotNet
 
             var data = ml.Data.LoadFromEnumerable(rows);
 
-            // ~70/15/15 split
             var split1 = ml.Data.TrainTestSplit(data, testFraction: 0.15, seed: Seed);
             var split2 = ml.Data.TrainTestSplit(split1.TrainSet, testFraction: 0.1765, seed: Seed);
 
@@ -59,17 +85,10 @@ namespace EdgeIdsDotNet
             var valid = split2.TestSet;
             var test = split1.TestSet;
 
-            // Stage 2 model: multiclass classifier for attack_type
-            var pipeline =
-                // keep a readable copy for confusion matrices
-                ml.Transforms.CopyColumns(outputColumnName: "LabelText", inputColumnName: nameof(FeatureRow.Label))
-
-                // IMPORTANT: overwrite the actual Label column with a Key label
+            var pipeline = ml.Transforms.CopyColumns(outputColumnName: "LabelText", inputColumnName: nameof(FeatureRow.Label))
                 .Append(ml.Transforms.Conversion.MapValueToKey(
                     outputColumnName: nameof(FeatureRow.Label),
                     inputColumnName: nameof(FeatureRow.Label)))
-
-                // Features
                 .Append(ml.Transforms.Concatenate(
                     "Features",
                     nameof(FeatureRow.PosDelta),
@@ -77,14 +96,27 @@ namespace EdgeIdsDotNet
                     nameof(FeatureRow.SpeedMag),
                     nameof(FeatureRow.AccelMag),
                     nameof(FeatureRow.SpeedPosConsistency),
-                    nameof(FeatureRow.HeadingAlignment)
+                    nameof(FeatureRow.HeadingAlignment),
+                    nameof(FeatureRow.PosX),
+                    nameof(FeatureRow.PosY),
+                    nameof(FeatureRow.SpdX),
+                    nameof(FeatureRow.SpdY),
+                    nameof(FeatureRow.AclX),
+                    nameof(FeatureRow.AclY),
+                    nameof(FeatureRow.HedX),
+                    nameof(FeatureRow.HedY),
+                    nameof(FeatureRow.PosResX),
+                    nameof(FeatureRow.PosResY),
+                    nameof(FeatureRow.SpdResX),
+                    nameof(FeatureRow.SpdResY),
+                    nameof(FeatureRow.AclResX),
+                    nameof(FeatureRow.AclResY),
+                    nameof(FeatureRow.HedResX),
+                    nameof(FeatureRow.HedResY)
                 ))
-
                 .Append(ml.MulticlassClassification.Trainers.LightGbm(
                     labelColumnName: nameof(FeatureRow.Label),
                     featureColumnName: "Features"))
-
-                // Convert predicted label back to string
                 .Append(ml.Transforms.Conversion.MapKeyToValue(
                     outputColumnName: "PredictedLabel",
                     inputColumnName: "PredictedLabel"));
@@ -121,7 +153,6 @@ namespace EdgeIdsDotNet
             Console.WriteLine("\nDone.");
         }
 
-        //data loading
         private static List<FeatureRow> LoadVeremiKaggleOnly(string path, bool noisy)
         {
             using var reader = new StreamReader(path);
@@ -129,7 +160,6 @@ namespace EdgeIdsDotNet
             string? headerLine = reader.ReadLine();
             if (string.IsNullOrWhiteSpace(headerLine)) return new List<FeatureRow>();
 
-            // Detect delimiter (your screenshot looks TSV-like; Kaggle sometimes provides CSV)
             char delim = headerLine.Contains('\t') ? '\t' : ',';
 
             string[] headers = SplitLine(headerLine, delim).Select(h => h.Trim()).ToArray();
@@ -141,23 +171,31 @@ namespace EdgeIdsDotNet
                 return idx;
             }
 
-            // Required columns
             int iType = Idx("type");
             int iTime = Idx("rcvTime");
             int iAttackType = Idx("attack_type");
 
-            // Optional
             int iAttack = Array.FindIndex(headers, h => string.Equals(h, "attack", StringComparison.OrdinalIgnoreCase));
 
-            // Choose noisy vs clean channels
-            int iPos0 = Idx(noisy ? "pos_noise_0" : "pos_0");
-            int iPos1 = Idx(noisy ? "pos_noise_1" : "pos_1");
-            int iSpd0 = Idx(noisy ? "spd_noise_0" : "spd_0");
-            int iSpd1 = Idx(noisy ? "spd_noise_1" : "spd_1");
-            int iAcl0 = Idx(noisy ? "acl_noise_0" : "acl_0");
-            int iAcl1 = Idx(noisy ? "acl_noise_1" : "acl_1");
-            int iHed0 = Idx(noisy ? "hed_noise_0" : "hed_0");
-            int iHed1 = Idx(noisy ? "hed_noise_1" : "hed_1");
+            // Clean indices
+            int iPos0 = Idx("pos_0");
+            int iPos1 = Idx("pos_1");
+            int iSpd0 = Idx("spd_0");
+            int iSpd1 = Idx("spd_1");
+            int iAcl0 = Idx("acl_0");
+            int iAcl1 = Idx("acl_1");
+            int iHed0 = Idx("hed_0");
+            int iHed1 = Idx("hed_1");
+
+            // Noisy indices
+            int iPosN0 = Idx("pos_noise_0");
+            int iPosN1 = Idx("pos_noise_1");
+            int iSpdN0 = Idx("spd_noise_0");
+            int iSpdN1 = Idx("spd_noise_1");
+            int iAclN0 = Idx("acl_noise_0");
+            int iAclN1 = Idx("acl_noise_1");
+            int iHedN0 = Idx("hed_noise_0");
+            int iHedN1 = Idx("hed_noise_1");
 
             var raw = new List<RawRow>(capacity: 250_000);
 
@@ -167,32 +205,58 @@ namespace EdgeIdsDotNet
                 if (string.IsNullOrWhiteSpace(line)) continue;
 
                 var parts = SplitLine(line, delim);
-                if (parts.Length < headers.Length) continue; // skip malformed
+                if (parts.Length < headers.Length) continue; 
 
                 string veh = parts[iType].Trim();
                 float t = ParseFloat(parts[iTime]);
 
-                string label = NormalizeLabel(parts[iAttackType].Trim());
-                if (string.IsNullOrWhiteSpace(label)) continue;
+                string binaryAttack = iAttack >= 0 ? parts[iAttack].Trim() : "1";
+                string attackType = parts[iAttackType].Trim();
+
+                string label;
+
+                if (binaryAttack == "0")
+                {
+                    label = "Normal";
+                }
+                else
+                {
+                    label = attackType;
+                }
+
+                if (string.IsNullOrWhiteSpace(label))
+                    continue;
 
                 raw.Add(new RawRow
                 {
                     VehicleId = veh,
                     Time = t,
                     Label = label,
+
+                    // Clean
                     PosX = ParseFloat(parts[iPos0]),
                     PosY = ParseFloat(parts[iPos1]),
-                    VelX = ParseFloat(parts[iSpd0]),
-                    VelY = ParseFloat(parts[iSpd1]),
-                    AccX = ParseFloat(parts[iAcl0]),
-                    AccY = ParseFloat(parts[iAcl1]),
+                    SpdX = ParseFloat(parts[iSpd0]),
+                    SpdY = ParseFloat(parts[iSpd1]),
+                    AclX = ParseFloat(parts[iAcl0]),
+                    AclY = ParseFloat(parts[iAcl1]),
                     HedX = ParseFloat(parts[iHed0]),
                     HedY = ParseFloat(parts[iHed1]),
-                    AttackBinary = iAttack >= 0 ? parts[iAttack].Trim() : ""
+
+                    // Noisy
+                    PosNX = ParseFloat(parts[iPosN0]),
+                    PosNY = ParseFloat(parts[iPosN1]),
+                    SpdNX = ParseFloat(parts[iSpdN0]),
+                    SpdNY = ParseFloat(parts[iSpdN1]),
+                    AclNX = ParseFloat(parts[iAclN0]),
+                    AclNY = ParseFloat(parts[iAclN1]),
+                    HedNX = ParseFloat(parts[iHedN0]),
+                    HedNY = ParseFloat(parts[iHedN1]),
+
+                    AttackBinary = binaryAttack
                 });
             }
 
-            // Feature engineering: deltas per "type" group, ordered by rcvTime
             var feat = new List<FeatureRow>(raw.Count);
 
             foreach (var g in raw.GroupBy(r => r.VehicleId))
@@ -205,25 +269,23 @@ namespace EdgeIdsDotNet
                     float dx = 0f, dy = 0f, dt = 0f;
                     if (prev != null)
                     {
-                        dx = r.PosX - prev.PosX;
-                        dy = r.PosY - prev.PosY;
+                        dx = r.PosNX - prev.PosNX;
+                        dy = r.PosNY - prev.PosNY;
                         dt = Math.Max(0f, r.Time - prev.Time);
                     }
 
                     float posDelta = (float)Math.Sqrt(dx * dx + dy * dy);
-                    float speedMag = (float)Math.Sqrt(r.VelX * r.VelX + r.VelY * r.VelY);
-                    float accelMag = (float)Math.Sqrt(r.AccX * r.AccX + r.AccY * r.AccY);
+                    float speedMag = (float)Math.Sqrt(r.SpdNX * r.SpdNX + r.SpdNY * r.SpdNY);
+                    float accelMag = (float)Math.Sqrt(r.AclNX * r.AclNX + r.AclNY * r.AclNY);
 
-                    // Consistency: reported speed vs computed from position delta / dt
                     float computedSpeed = (dt > 1e-9f) ? (posDelta / dt) : 0f;
                     float speedPosConsistency = (computedSpeed > 1e-6f) ? (speedMag / computedSpeed) : 1f;
 
-                    // Heading alignment: treat hed_0/hed_1 as a direction vector and compare to movement vector
-                    float headingAlignment = 0f; // radians, 0..pi
+                    float headingAlignment = 0f; 
                     if (posDelta > 1e-6f)
                     {
-                        double moveAngle = Math.Atan2(dy, dx);
-                        double headAngle = Math.Atan2(r.HedY, r.HedX);
+                        double moveAngle = Math.Atan2(dy, dx); 
+                        double headAngle = Math.Atan2(r.HedNY, r.HedNX);
                         headingAlignment = (float)AngleDiff(moveAngle, headAngle);
                     }
 
@@ -237,7 +299,23 @@ namespace EdgeIdsDotNet
                         SpeedMag = speedMag,
                         AccelMag = accelMag,
                         SpeedPosConsistency = speedPosConsistency,
-                        HeadingAlignment = headingAlignment
+                        HeadingAlignment = headingAlignment,
+                        PosX = r.PosNX,
+                        PosY = r.PosNY,
+                        SpdX = r.SpdNX,
+                        SpdY = r.SpdNY,
+                        AclX = r.AclNX,
+                        AclY = r.AclNY,
+                        HedX = r.HedNX,
+                        HedY = r.HedNY,
+                        PosResX = r.PosNX - r.PosX,
+                        PosResY = r.PosNY - r.PosY,
+                        SpdResX = r.SpdNX - r.SpdX,
+                        SpdResY = r.SpdNY - r.SpdY,
+                        AclResX = r.AclNX - r.AclX,
+                        AclResY = r.AclNY - r.AclY,
+                        HedResX = r.HedNX - r.HedX,
+                        HedResY = r.HedNY - r.HedY
                     });
 
                     prev = r;
@@ -328,7 +406,6 @@ namespace EdgeIdsDotNet
             Console.WriteLine($"TP={tp}, FP={fp}, TN={tn}, FN={fn}");
         }
 
-        // “Confusion matrices per attack type” = one-vs-rest counts per label
         private static void PrintPerLabelConfusion(MLContext ml, IDataView predictions)
         {
             var preds = ml.Data.CreateEnumerable<PredRow>(predictions, reuseRowObject: false).ToList();
@@ -410,14 +487,12 @@ namespace EdgeIdsDotNet
                 {
                     var pred = predEngine.Predict(cur).PredictedLabel;
 
-                    // Evasion success = classifier says "Normal"
                     if (string.Equals(pred, "Normal", StringComparison.OrdinalIgnoreCase))
                     {
                         evaded++;
                         break;
                     }
 
-                    // Drift suspicious magnitudes down (simple evasion simulation)
                     cur.PosDelta = (float)(cur.PosDelta * (1.0 - driftPerStep));
                     cur.SpeedMag = (float)(cur.SpeedMag * (1.0 - driftPerStep));
                     cur.AccelMag = (float)(cur.AccelMag * (1.0 - driftPerStep));
@@ -433,7 +508,6 @@ namespace EdgeIdsDotNet
             var rows = ml.Data.CreateEnumerable<FeatureRow>(test, reuseRowObject: false).Take(sampleCount).ToList();
             var predEngine = ml.Model.CreatePredictionEngine<FeatureRow, PredOut>(model);
 
-            // Warm-up
             for (int i = 0; i < Math.Min(200, rows.Count); i++) predEngine.Predict(rows[i]);
 
             var times = new List<double>(rows.Count);
@@ -468,10 +542,8 @@ namespace EdgeIdsDotNet
 
         private static string[] SplitLine(string line, char delimiter)
         {
-            // TSV: simple split
             if (delimiter == '\t') return line.Split('\t');
 
-            // CSV: minimal quote-aware split
             var result = new List<string>();
             var cur = new StringBuilder();
             bool inQuotes = false;
@@ -523,7 +595,7 @@ namespace EdgeIdsDotNet
         private static double AngleDiff(double a, double b)
         {
             double diff = Math.Abs(a - b) % (2 * Math.PI);
-            return diff > Math.PI ? (2 * Math.PI - diff) : diff; // 0..pi
+            return diff > Math.PI ? (2 * Math.PI - diff) : diff;
         }
     }
 }
